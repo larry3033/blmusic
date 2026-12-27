@@ -1,0 +1,198 @@
+diff --git a/esp-idf/components/bt/Kconfig b/esp-idf/components/bt/Kconfig
+index 5e74f5e..af2b4b2 100644
+--- a/esp-idf/components/bt/Kconfig
++++ b/esp-idf/components/bt/Kconfig
+@@ -60,7 +60,7 @@ menu "Bluetooth"
+ 
+     menu "Bluedroid Options"
+         depends on BT_BLUEDROID_ENABLED
+-        source "$IDF_PATH/components/bt/host/bluedroid/Kconfig.in"
++        rsource "host/bluedroid/Kconfig.in"
+     endmenu
+ 
+     menu "NimBLE Options"
+diff --git a/esp-idf/components/bt/controller/esp32/bt.c b/esp-idf/components/bt/controller/esp32/bt.c
+index 1e06d46..ab4e5ea 100644
+--- a/esp-idf/components/bt/controller/esp32/bt.c
++++ b/esp-idf/components/bt/controller/esp32/bt.c
+@@ -27,6 +27,7 @@
+ #include "esp_attr.h"
+ #ifdef CONFIG_ESP_PHY_ENABLED
+ #include "esp_phy_init.h"
++#include "esp_private/sleep_modem.h"
+ #endif
+ #include "esp_bt.h"
+ #include "esp_err.h"
+@@ -1692,7 +1693,7 @@ esp_err_t esp_bt_controller_init(esp_bt_controller_config_t *cfg)
+ 
+     ESP_LOGI(BTDM_LOG_TAG, "BT controller compile version [%s]", btdm_controller_get_compile_version());
+ 
+-    esp_phy_modem_init();
++    esp_phy_modem_init(SLEEP_MODEM_BT);
+ 
+     esp_bt_power_domain_on();
+ 
+@@ -1867,7 +1868,7 @@ static void bt_controller_deinit_internal(void)
+ 
+     esp_bt_power_domain_off();
+ 
+-    esp_phy_modem_deinit();
++    esp_phy_modem_deinit(SLEEP_MODEM_BT);
+ }
+ 
+ static void bt_controller_shutdown(void* arg)
+diff --git a/esp-idf/components/bt/host/bluedroid/btc/profile/std/a2dp/bta_av_co.c b/esp-idf/components/bt/host/bluedroid/btc/profile/std/a2dp/bta_av_co.c
+index 215f30e..86655ab 100644
+--- a/esp-idf/components/bt/host/bluedroid/btc/profile/std/a2dp/bta_av_co.c
++++ b/esp-idf/components/bt/host/bluedroid/btc/profile/std/a2dp/bta_av_co.c
+@@ -327,6 +327,8 @@ BOOLEAN bta_av_co_audio_init(btav_a2dp_codec_index_t codec_index,
+ #endif
+         return A2DP_InitCodecConfig(codec_index, p_codec_info);
+     } else if (tsep == AVDT_TSEP_SNK) {
++        extern int blmusic_accept_codec(int index);
++        if (!blmusic_accept_codec(codec_index - BTAV_A2DP_CODEC_INDEX_SINK_MIN)) return FALSE;
+         return A2DP_InitCodecConfig(codec_index, p_codec_info);
+     } else {
+         APPL_TRACE_WARNING("invalid SEP type %d", tsep);
+diff --git a/esp-idf/components/bt/host/bluedroid/btc/profile/std/a2dp/btc_a2dp_sink.c b/esp-idf/components/bt/host/bluedroid/btc/profile/std/a2dp/btc_a2dp_sink.c
+index dbc0aa9..e2ce0dd 100644
+--- a/esp-idf/components/bt/host/bluedroid/btc/profile/std/a2dp/btc_a2dp_sink.c
++++ b/esp-idf/components/bt/host/bluedroid/btc/profile/std/a2dp/btc_a2dp_sink.c
+@@ -190,6 +190,8 @@ static size_t btc_a2dp_sink_decode_buf_size(btav_a2dp_codec_index_t codec_index)
+     }
+ }
+ 
++static unsigned media_drops;
++unsigned blmusic_media_drops(void) { return __atomic_load_n(&media_drops, __ATOMIC_RELAXED); }
+ static UINT8 btc_a2dp_sink_queue_limit(void)
+ {
+     switch (a2dp_sink_local_param.codec_index) {
+@@ -324,7 +326,7 @@ static void btc_a2dp_sink_ctrl(void *param)
+         btc_a2dp_sink_rx_flush();
+         break;
+     default:
+-        APPL_TRACE_WARNING("media task unhandled evt: 0x%x\n", sig);
++        APPL_TRACE_WARNING("media task unhandled evt: 0x%x\n", p_buf->event);
+     }
+ 
+     if (param != NULL) {
+@@ -697,7 +699,8 @@ static void btc_a2dp_sink_handle_inc_media(BT_HDR *p_msg)
+     if (a2dp_sink_local_param.decoder->decode_packet) {
+         unsigned char* buf = a2dp_sink_local_param.decode_buf;
+         size_t buf_len = a2dp_sink_local_param.decode_buf_len;
+-        a2dp_sink_local_param.decoder->decode_packet(p_msg, buf, buf_len);
++        if (!a2dp_sink_local_param.decoder->decode_packet(p_msg, buf, buf_len))
++            __atomic_add_fetch(&media_drops,1,__ATOMIC_RELAXED);
+     }
+ }
+ 
+@@ -776,6 +779,7 @@ UINT8 btc_a2dp_sink_enque_buf(BT_HDR *p_pkt)
+ 
+     UINT8 queue_limit = btc_a2dp_sink_queue_limit();
+     if (fixed_queue_length(a2dp_sink_local_param.btc_aa_snk_cb.RxSbcQ) >= queue_limit) {
++        __atomic_add_fetch(&media_drops,1,__ATOMIC_RELAXED);
+         APPL_TRACE_WARNING("Pkt dropped, codec queue full (%u)\n", (unsigned)queue_limit);
+         osi_free(p_pkt);  /* Free original - caller expects us to take ownership */
+         return fixed_queue_length(a2dp_sink_local_param.btc_aa_snk_cb.RxSbcQ);
+diff --git a/esp-idf/components/bt/host/bluedroid/external/libfreeaptx/main/freeaptx.c b/esp-idf/components/bt/host/bluedroid/external/libfreeaptx/main/freeaptx.c
+index 21ac581..c13d047 100644
+--- a/esp-idf/components/bt/host/bluedroid/external/libfreeaptx/main/freeaptx.c
++++ b/esp-idf/components/bt/host/bluedroid/external/libfreeaptx/main/freeaptx.c
+@@ -1355,6 +1355,9 @@ size_t aptx_decode16(struct aptx_context *ctx, const unsigned char *input, size_
+     return ipos;
+ }
+ 
++static unsigned phase_errors;
++unsigned blmusic_aptx_phase_errors(void) { return __atomic_load_n(&phase_errors, __ATOMIC_RELAXED); }
++
+ size_t aptx_decode32(struct aptx_context *ctx, const unsigned char *input, size_t input_size, unsigned char *output, size_t output_size, size_t *written)
+ {
+     const size_t sample_size = ctx->hd ? 6 : 4;
+@@ -1363,8 +1366,13 @@ size_t aptx_decode32(struct aptx_context *ctx, const unsigned char *input, size_
+     size_t ipos, opos;
+ 
+     for (ipos = 0, opos = 0; ipos + sample_size <= input_size && (opos + 4*NB_CHANNELS*4 <= output_size || ctx->decode_skip_leading > 0); ipos += sample_size) {
+-        if (aptx_decode_samples(ctx, input + ipos, samples))
+-            break;
++        /* A2DP delivers whole codewords. A missing packet may shift the
++         * eight-word marker phase. decode_samples already advanced prediction;
++         * do not feed it the same word twice or discard the packet tail. */
++        if (aptx_decode_samples(ctx, input + ipos, samples)) {
++            __atomic_add_fetch(&phase_errors, 1, __ATOMIC_RELAXED);
++            if (ctx->sync_idx != 0) ctx->sync_idx = 0;
++        }
+         sample = 0;
+         if (ctx->decode_skip_leading > 0) {
+             ctx->decode_skip_leading--;
+diff --git a/esp-idf/components/bt/host/bluedroid/external/libldac-dec/src/tables_ldac.o.c b/esp-idf/components/bt/host/bluedroid/external/libldac-dec/src/tables_ldac.o.c
+index 4d5631e..6c6c7cf 100644
+--- a/esp-idf/components/bt/host/bluedroid/external/libldac-dec/src/tables_ldac.o.c
++++ b/esp-idf/components/bt/host/bluedroid/external/libldac-dec/src/tables_ldac.o.c
+@@ -18,7 +18,7 @@ DECLFUNC const unsigned char ga_max_nbands_ldac[LDAC_NSUPSMPLRATEID] = {
+     LDAC_1FSNBANDS, LDAC_1FSNBANDS, LDAC_2FSNBANDS, LDAC_2FSNBANDS,
+ };
+ 
+-DECLFUNC const char gaa_nlnn_shift_ldac[LDAC_NSUPSMPLRATEID][LDAC_NSFTSTEP] = {
++DECLFUNC const signed char gaa_nlnn_shift_ldac[LDAC_NSUPSMPLRATEID][LDAC_NSFTSTEP] = {
+     {-1, -1,  0,  0, -1},
+     {-1, -1,  0,  0, -1},
+     {-1,  0,  0, -1, -1},
+diff --git a/esp-idf/components/bt/host/bluedroid/external/libldac-dec/src/unpack_ldac.o.c b/esp-idf/components/bt/host/bluedroid/external/libldac-dec/src/unpack_ldac.o.c
+index 9880b37..6e50f8e 100644
+--- a/esp-idf/components/bt/host/bluedroid/external/libldac-dec/src/unpack_ldac.o.c
++++ b/esp-idf/components/bt/host/bluedroid/external/libldac-dec/src/unpack_ldac.o.c
+@@ -196,7 +196,7 @@ DECLFUNC int unpack_raw_data_frame_ldac(
+                   *p_loc -= p_hcsf->maxlen - p_hcsf->p_tbl[dif].len;
+                   sfc_bitlen = p_ac->sfc_bitlen;
+                   int v91 = dif >> (sfc_bitlen - 1);
+-                  dif = dif | (-1 << sfc_bitlen);
++                  dif = dif | (int)(~0u << sfc_bitlen);
+                   if ((v91 & 1) != 0) v89 = dif & 0x1F;
+                   p_ac->a_idsf[iqu] = (int8_t)(((unsigned char)p_ac->p_ab->ap_ac[0]->a_idsf[iqu] + v89) & 0x1F);
+                 }
+@@ -275,7 +275,7 @@ DECLFUNC int unpack_raw_data_frame_ldac(
+                   read_unpack_ldac(wl, p_stream, p_loc, &p_idata);
+                   v41 = p_idata;
+                   if ((v38 & p_idata) != 0) {
+-                    v41 = (-1 << wl) | p_idata;
++                    v41 = (int)(~0u << wl) | p_idata;
+                   }
+                   p_ac->a_qspec[isp] = (int16_t)v41;
+                 }
+@@ -294,7 +294,7 @@ DECLFUNC int unpack_raw_data_frame_ldac(
+                 for (isp = lsp; hsp != isp; ++isp) {
+                   read_unpack_ldac(wl, p_stream, p_loc, &p_idata);
+                   int v49 = p_idata;
+-                  if (((p_idata >> (wl - 1)) & 1) != 0) v49 = p_idata | (-1 << wl);
++                  if (((p_idata >> (wl - 1)) & 1) != 0) v49 = p_idata | (int)(~0u << wl);
+                   p_ac->a_rspec[isp] = (int16_t)v49;
+                 }
+               }
+@@ -320,4 +320,4 @@ DECLFUNC int unpack_raw_data_frame_ldac(
+   }
+   *p_nbytes_used = *p_loc / LDAC_BYTESIZE;
+   return 0;
+-}
+\ No newline at end of file
++}
+diff --git a/esp-idf/components/bt/host/bluedroid/stack/a2dp/a2dp_vendor_aptx_decoder.c b/esp-idf/components/bt/host/bluedroid/stack/a2dp/a2dp_vendor_aptx_decoder.c
+index c2d465d..dd89183 100644
+--- a/esp-idf/components/bt/host/bluedroid/stack/a2dp/a2dp_vendor_aptx_decoder.c
++++ b/esp-idf/components/bt/host/bluedroid/stack/a2dp/a2dp_vendor_aptx_decoder.c
+@@ -93,6 +93,7 @@ ssize_t a2dp_aptx_decoder_decode_packet_header(BT_HDR* p_buf) {
+         return 0;
+     }
+     size_t header_len = sizeof(struct media_packet_header);
++    if (p_buf->len < header_len) return -1;
+     p_buf->offset += header_len;
+     p_buf->len -= header_len;
+     return 0;
+@@ -105,6 +106,8 @@ bool a2dp_aptx_decoder_decode_packet(BT_HDR* p_buf, unsigned char* buf, size_t b
+     unsigned char* src = ((unsigned char *)(p_buf + 1) + p_buf->offset);
+     int32_t src_size = p_buf->len;
+     int32_t avail = buf_len;
++    if (!decoder_context || !buf || buf_len < 256 ||
++        src_size % (a2dp_aptx_decoder_cb.aptx_type == APTX_HD ? 6 : 4)) return false;
+ 
+     size_t processed = -1;
+     while (src_size > 0 && processed) {

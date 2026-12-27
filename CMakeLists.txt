@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22)
+if(BLMUSIC_COMMUNITY_BT)
+    list(APPEND EXTRA_COMPONENT_DIRS "${BLMUSIC_COMMUNITY_BT}")
+endif()
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(blmusic)

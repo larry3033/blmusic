@@ -1,0 +1,31 @@
+# ESP-IDF build trees and generated configuration
+/build/
+/build_community/
+/build_test32/
+/usb_s3/build/
+/sdkconfig
+/sdkconfig.old
+*.log
+/test32-build*.txt
+
+# Python / host packaging outputs
+/desktop/build/
+/desktop/__pycache__/
+/desktop/BLMusicTuner.exe
+**/__pycache__/
+*.pyc
+
+# Local toolchains, downloads and vendored runtime dependencies
+/.tooling/
+/.tuner_lib/
+/usb_s3/managed_components/
+
+# Local editor settings
+/.vscode/
+
+# Packaged binaries and local snapshots (not source)
+/*.zip
+/handover-20261224/
+
+# Unfinished Flutter template scaffold (not the working tuner)
+/blmusic_tuner/
